@@ -26,6 +26,11 @@ clean_excel.py
   # 不去重(有些客户要求保留所有原始记录)
   python clean_excel.py --no-dedup
 
+  # 客户的日期是欧式"日/月/年"(3/5/2026 表示 5月3日)时:
+  python clean_excel.py --date-order dmy
+  # 不指定时默认 --date-order mdy,即美式"月/日/年"(3/5/2026 表示 3月5日)
+  # 年-月-日、20260305、2026年3月5日 等无歧义格式不受该参数影响
+
   # 只看清洗结果不写文件(快速检查)
   python clean_excel.py --dry-run
 
@@ -64,17 +69,27 @@ COLUMN_ALIASES = {
 }
 
 
-def parse_date(value):
+def parse_date(value, date_order="mdy"):
     """
     把各种奇形怪状的日期写法转成 datetime.date。
-    解析不了就返回 None(后面会被当成空值剔除)。
+    解析不了就返回 None(输出里标为"未知",计入报告的"日期待确认")。
 
     覆盖的格式:
         2026-03-05 / 2026/3/5 / 2026.3.5  -> 用 - / . 统一成 -
         20260305                          -> 8 位纯数字
         2026年3月5日                       -> 中文
-        3/5/2026                          -> 美式月/日/年
+        3/5/2026                          -> 歧义日期,按 date_order 约定解释
         已经是 datetime / date / Timestamp 的 -> 直接转
+
+    date_order 参数(修复"日期歧义被静默解析错"的关键):
+        "mdy"(默认): 3-5-2026 -> 3月5日,美式 月/日/年
+        "dmy"       : 3-5-2026 -> 5月3日,欧式 日/月/年
+    同一个字符串两种读法都合法时,严格按 date_order 来,不再偷偷按固定顺序猜;
+    只有按选定约定根本解析不出(如 13-5-2026,13 月不存在)才回退到另一种
+    —— 此时只有一种读法成立,不存在歧义,不会解错。
+
+    注意:只有年月的写法(如 2026-03)不再自动补成 1 号(那是造出来的假日期),
+    而是返回 None,交给报告里的"日期待确认"让人工核实。
     """
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
@@ -103,13 +118,16 @@ def parse_date(value):
     )
     text = re.sub(r"\s+", "", text)
 
-    # 按优先级尝试各种格式,%m 和 %d 容易混,所以年月日在前的先试
+    # 年月日在前的格式无歧义,先试;
+    # 月/日在前还是日/月在前有歧义,严格按 date_order 指定的约定解析
+    ambiguous = {"mdy": "%m-%d-%Y", "dmy": "%d-%m-%Y"}
+    preferred = ambiguous.get(date_order, "%m-%d-%Y")
+    fallback = "%d-%m-%Y" if preferred == "%m-%d-%Y" else "%m-%d-%Y"
     patterns = [
-        "%Y-%m-%d",   # 2026-3-5(已补齐前导0也走这个)
-        "%Y%m%d",     # 20260305
-        "%Y-%m",      # 只有年月
-        "%m-%d-%Y",   # 3-5-2026 美式
-        "%d-%m-%Y",   # 5-3-2026 欧式
+        "%Y-%m-%d",   # 2026-3-5(已补齐前导0也走这个),无歧义
+        "%Y%m%d",     # 20260305,无歧义
+        preferred,    # 歧义日期:按用户约定的顺序解释
+        fallback,     # 仅当首选约定解析不出(如 13-5-2026)才会走到,此时无歧义
     ]
     for fmt in patterns:
         try:
@@ -183,8 +201,9 @@ def normalize_columns(df: pd.DataFrame, file_name: str) -> pd.DataFrame:
     return df[CANONICAL_COLUMNS]
 
 
-def clean_one_file(path: str) -> tuple[pd.DataFrame, dict]:
-    """清洗单个文件,返回(清洗后的 DataFrame, 该文件的统计信息)。"""
+def clean_one_file(path: str, date_order: str = "mdy") -> tuple[pd.DataFrame, dict]:
+    """清洗单个文件,返回(清洗后的 DataFrame, 该文件的统计信息)。
+    date_order 透传给 parse_date,控制歧义日期按月/日还是日/月解释。"""
     file_name = os.path.basename(path)
     # .xlsx 显式指定 openpyxl 引擎,避免 pandas 自动判断失败(文件扩展名大小写、路径特殊字符都可能踩坑)
     engine = "openpyxl" if path.lower().endswith(".xlsx") else None
@@ -203,7 +222,7 @@ def clean_one_file(path: str) -> tuple[pd.DataFrame, dict]:
     df["客户姓名"] = df["客户姓名"].map(parse_name)
     df["联系电话"] = df["联系电话"].map(parse_phone)
     df["消费金额"] = df["消费金额"].map(parse_amount)
-    df["消费日期"] = df["消费日期"].map(lambda v: parse_date(v))
+    df["消费日期"] = df["消费日期"].map(lambda v: parse_date(v, date_order=date_order))
 
     # 整行全空 -> 剔除
     before = len(df)
@@ -256,6 +275,13 @@ def main() -> int:
     )
     parser.add_argument("--no-dedup", action="store_true", help="合并后不做跨文件去重")
     parser.add_argument("--dry-run", action="store_true", help="只处理不写文件,用于快速检查")
+    parser.add_argument(
+        "--date-order",
+        choices=["mdy", "dmy"],
+        default="mdy",
+        help="歧义日期(如 3/5/2026)的解释约定:mdy=月/日/年(默认,美式),dmy=日/月/年(欧式)。"
+             "年-月-日等无歧义格式不受影响",
+    )
     args = parser.parse_args()
 
     start = time.time()
@@ -273,11 +299,12 @@ def main() -> int:
         print(f"[错误] {args.input} 里没有找到 xlsx/xls 文件")
         return 1
 
-    print(f"发现 {len(files)} 个文件,开始清洗...\n")
+    order_desc = "月/日/年(美式)" if args.date_order == "mdy" else "日/月/年(欧式)"
+    print(f"发现 {len(files)} 个文件,开始清洗...(歧义日期按 {order_desc} 解释)\n")
 
     frames, all_stats = [], []
     for path in files:
-        df, stats = clean_one_file(path)
+        df, stats = clean_one_file(path, date_order=args.date_order)
         frames.append(df)
         all_stats.append(stats)
         print(
@@ -346,6 +373,7 @@ def main() -> int:
         f.write(f"输入目录:{os.path.abspath(args.input)}\n")
         f.write(f"输出文件:{os.path.abspath(args.output)}\n")
         f.write(f"文件数量:{len(files)} 个\n")
+        f.write(f"歧义日期解释约定:{order_desc},可用 --date-order 切换\n")
         f.write(f"原始总行数:{total_raw} 行\n")
         f.write(f"最终有效行数:{len(merged)} 行\n")
         f.write(f"跨文件重复剔除:{cross_dup} 行\n")
