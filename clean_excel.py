@@ -41,12 +41,14 @@ clean_excel.py
 
 import argparse
 import datetime
+import importlib.util
 import os
 import re
 import sys
 import time
 
 import pandas as pd
+from openpyxl.styles import Alignment, Font
 
 # ---------------------------------------------------------------
 # 项目根目录:用脚本自身位置推算,而不是用当前工作目录
@@ -58,6 +60,19 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 统一的列名:不管你原来叫什么,最后都变成这四个
 # ---------------------------------------------------------------
 CANONICAL_COLUMNS = ["客户姓名", "联系电话", "消费金额", "消费日期"]
+
+# 去重键:文件内与跨文件去重共用这一处定义,以后改键只改这里(v1.2.0)
+DEDUP_KEYS = ["客户姓名", "联系电话", "消费金额", "消费日期"]
+
+
+def _display_width(value) -> int:
+    """列宽估算:中文等全角字符按 2 个宽度单位计,避免表头被挤得溢出到邻列。"""
+    return sum(2 if ord(ch) > 127 else 1 for ch in str(value))
+
+
+def _mask_user_path(path: str) -> str:
+    """报告里的本机路径脱敏:把 C:\\Users\\<用户名> 或 /home/<用户名> 中的用户名替换成 ***。"""
+    return re.sub(r"([A-Za-z]:[\\/]Users[\\/]|[\\/]home[\\/])[^\\/]+", r"\1***", path)
 
 # 列名映射表:左边是可能出现的各种写法,右边是统一后的名字
 # 客户表头怎么变,往这里加一行就行 —— 这是脚本可维护的关键
@@ -138,7 +153,16 @@ def parse_date(value, date_order="mdy"):
 
 
 def parse_amount(value):
-    """把 '¥1,234.50元' 这类字符串洗成 float,洗不出来返回 None。"""
+    """把 '¥1,234.50元' / '1.234,50'(欧式) 这类字符串洗成 float,洗不出来返回 None。
+
+    v1.2.0 修复:旧版无脑删逗号,欧式 '1.234,50'(=1234.50) 会被洗成 1.23,错 1000 倍。
+    现在先辨认格式再转换:
+        1.234,50 / 1.234.567,89  -> 欧式(点作千分位,逗号作小数点)
+        1234,50                  -> 欧式无千分位
+        1,234.50 / 1,234         -> 美式(逗号作千分位)
+        1234.50                  -> 纯数字
+    认不出的写法(如 '2万'、'12,34,567')返回 None,该行按"金额缺失"计入无效行剔除,不瞎猜。
+    """
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
     if isinstance(value, (int, float)):
@@ -147,8 +171,19 @@ def parse_amount(value):
     text = str(value).strip()
     if not text:
         return None
-    # 删掉货币符号、千分位逗号、单位、空格,只留数字和小数点
-    text = re.sub(r"[¥￥$,，元块\s]", "", text)
+    # 删掉货币符号、单位、空格;逗号和小数点先留着,辨完格式再处理
+    text = re.sub(r"[¥￥$元块\s]", "", text).replace("，", ",").replace("．", ".")
+    if re.fullmatch(r"-?\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?", text):
+        # 欧式:1.234,50 -> 1234.50(点千分位删掉,逗号变小数点)
+        text = text.replace(".", "").replace(",", ".")
+    elif re.fullmatch(r"-?\d+,\d{1,2}", text):
+        # 欧式无千分位:1234,50 -> 1234.50
+        text = text.replace(",", ".")
+    elif re.fullmatch(r"-?\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?", text):
+        # 美式:1,234.50 -> 1234.50(逗号千分位删掉)
+        text = text.replace(",", "")
+    elif not re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+        return None  # 认不出的写法,交人工确认
     try:
         return round(float(text), 2)
     except ValueError:
@@ -156,19 +191,32 @@ def parse_amount(value):
 
 
 def parse_phone(value):
-    """把 '138-0000-0000' / '+86 13800000000' / ' 13800000000 ' 统一成 11 位纯数字。"""
+    """把 '138-0000-0000' / '+86 13800000000' / ' 13800000000 ' 统一成 11 位纯数字。
+    v1.2.0:校验必须是 1[3-9] 开头的 11 位手机号,不合格返回 None(计入"电话待确认"),
+    不再把 '12345' 这种明显不是手机号的值原样输出。"""
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
     text = str(value).strip()
     if not text:
         return None
-    # Excel 偶尔会把电话当数字存,变成 1.38e10 这种,先转整数字符串
+    # Excel 偶尔会把电话当数字存,有两种坏形态:
+    #   ① "13800000000.0"  -> 带 .0 尾巴,直接截掉
+    #   ② "1.38E+10" / "1.38e10" -> 科学计数法,必须先还原成整数,
+    #      否则下面提取数字会把 "1.38E+10" 洗成 "13810" 这种错号(v1.1.1 修复)
     if re.fullmatch(r"\d+\.0+", text):
         text = text.split(".")[0]
+    elif re.fullmatch(r"\d+(\.\d+)?[eE][+-]?\d+", text):
+        try:
+            # 11 位手机号远小于 float 的精确整数上限(2^53),转换不会丢精度
+            text = str(int(float(text)))
+        except (ValueError, OverflowError):
+            pass
     digits = re.sub(r"\D", "", text)
     if digits.startswith("86") and len(digits) == 13:
         digits = digits[2:]
-    return digits or None
+    if re.fullmatch(r"1[3-9]\d{9}", digits):
+        return digits
+    return None
 
 
 def parse_name(value):
@@ -180,31 +228,48 @@ def parse_name(value):
     return text or None
 
 
-def normalize_columns(df: pd.DataFrame, file_name: str) -> pd.DataFrame:
-    """把当前文件的表头映射成统一列名,不认识的列直接丢掉。"""
+def normalize_columns(df: pd.DataFrame, file_name: str) -> tuple[pd.DataFrame, list]:
+    """把当前文件的表头映射成统一列名,返回(统一后的 df, 列处理提示列表)。
+    v1.2.0:不再静默丢列——被丢弃的列、一名多列的冲突都写进提示,进报告。"""
+    notes = []
     rename_map = {}
+    extra_matched = set()
     for target, aliases in COLUMN_ALIASES.items():
-        for col in df.columns:
-            clean_col = str(col).strip().lower()
-            if clean_col in [a.lower() for a in aliases]:
-                rename_map[col] = target
-                break
+        alias_lower = [a.lower() for a in aliases]
+        matched = [col for col in df.columns if str(col).strip().lower() in alias_lower]
+        if matched:
+            rename_map[matched[0]] = target
+            for extra in matched[1:]:
+                extra_matched.add(extra)
+                notes.append(
+                    f"列「{extra}」也匹配「{target}」,仅保留先出现的「{matched[0]}」,「{extra}」被丢弃"
+                )
 
     df = df.rename(columns=rename_map)
+
+    dropped = [str(c) for c in df.columns if c not in CANONICAL_COLUMNS and c not in extra_matched]
+    if dropped:
+        notes.append(f"未识别列已丢弃:{'、'.join(dropped)}(如需保留,往 COLUMN_ALIASES 加别名)")
 
     # 补齐缺失的列,保证 4 列都在,后续 concat 才对得上
     for col in CANONICAL_COLUMNS:
         if col not in df.columns:
             df[col] = None
-            print(f"  [提示] {file_name} 缺少列「{col}」,已补空值")
+            notes.append(f"缺少列「{col}」,已补空值")
 
-    return df[CANONICAL_COLUMNS]
+    return df[CANONICAL_COLUMNS], notes
 
 
 def clean_one_file(path: str, date_order: str = "mdy") -> tuple[pd.DataFrame, dict]:
     """清洗单个文件,返回(清洗后的 DataFrame, 该文件的统计信息)。
     date_order 透传给 parse_date,控制歧义日期按月/日还是日/月解释。"""
     file_name = os.path.basename(path)
+    # .xls 老格式需要 xlrd,没装就给出明确指引(v1.2.0:不再让整批莫名崩溃)
+    if path.lower().endswith(".xls") and importlib.util.find_spec("xlrd") is None:
+        raise RuntimeError(
+            f"{file_name} 是 .xls 老格式,需要 xlrd 才能读取。"
+            f"请先执行 python -m pip install xlrd,或用 Excel 另存为 .xlsx"
+        )
     # .xlsx 显式指定 openpyxl 引擎,避免 pandas 自动判断失败(文件扩展名大小写、路径特殊字符都可能踩坑)
     engine = "openpyxl" if path.lower().endswith(".xlsx") else None
     try:
@@ -216,9 +281,10 @@ def clean_one_file(path: str, date_order: str = "mdy") -> tuple[pd.DataFrame, di
         ) from exc
     raw_rows = len(df)
 
-    df = normalize_columns(df, file_name)
+    df, col_notes = normalize_columns(df, file_name)
 
-    # 逐列清洗
+    # 逐列清洗(电话清洗前留一份原值,用来统计"电话待确认")
+    raw_phone = df["联系电话"].copy()
     df["客户姓名"] = df["客户姓名"].map(parse_name)
     df["联系电话"] = df["联系电话"].map(parse_phone)
     df["消费金额"] = df["消费金额"].map(parse_amount)
@@ -234,12 +300,22 @@ def clean_one_file(path: str, date_order: str = "mdy") -> tuple[pd.DataFrame, di
     df = df.dropna(subset=["客户姓名", "消费金额"])
     invalid_removed = before - len(df)
 
-    # 日期解析失败的保留行:不删除,但要在报告里标出来让客户自己确认
+    # 日期/电话解析失败的保留行:不删除,但要在报告里标出来让客户自己确认
     date_failed = int(df["消费日期"].isna().sum())
+    raw_phone_kept = raw_phone.loc[df.index]
+    phone_failed = int(
+        (raw_phone_kept.notna() & raw_phone_kept.astype(str).str.strip().ne("") & df["联系电话"].isna()).sum()
+    )
 
     # 文件内去重(同一人同一天同一金额视为重复)
+    # v1.2.0:日期未知的行不参与去重——两条不同记录可能只是日期都没解析出来,
+    # 按"姓名+电话+金额+未知"去重会把它们误当成重复删掉
     before = len(df)
-    df = df.drop_duplicates(subset=["客户姓名", "联系电话", "消费金额", "消费日期"])
+    has_date = df["消费日期"].notna()
+    df = pd.concat(
+        [df[has_date].drop_duplicates(subset=DEDUP_KEYS), df[~has_date]],
+        ignore_index=True,
+    )
     dup_removed = before - len(df)
 
     # 把日期转成可读字符串,解析失败的写成"未知";金额保留 2 位
@@ -253,7 +329,9 @@ def clean_one_file(path: str, date_order: str = "mdy") -> tuple[pd.DataFrame, di
         "无效行剔除": invalid_removed,
         "去重剔除": dup_removed,
         "日期待确认": date_failed,
+        "电话待确认": phone_failed,
         "保留行数": len(df),
+        "列提示": col_notes,
     }
     return df, stats
 
@@ -302,24 +380,41 @@ def main() -> int:
     order_desc = "月/日/年(美式)" if args.date_order == "mdy" else "日/月/年(欧式)"
     print(f"发现 {len(files)} 个文件,开始清洗...(歧义日期按 {order_desc} 解释)\n")
 
-    frames, all_stats = [], []
+    frames, all_stats, failed_files = [], [], []
     for path in files:
-        df, stats = clean_one_file(path, date_order=args.date_order)
+        try:
+            df, stats = clean_one_file(path, date_order=args.date_order)
+        except Exception as exc:
+            # v1.2.0:单个坏文件不再中断整批,跳过并记录,最后统一报告
+            failed_files.append((os.path.basename(path), str(exc)))
+            print(f"  [跳过] {os.path.basename(path)}: {exc}")
+            continue
         frames.append(df)
         all_stats.append(stats)
         print(
             f"  {stats['文件']}: 原始 {stats['原始行数']} 行 -> 保留 {stats['保留行数']} 行"
             f"(空行 {stats['空行剔除']} / 无效 {stats['无效行剔除']} / 重复 {stats['去重剔除']}"
-            f" / 日期待确认 {stats['日期待确认']})"
+            f" / 日期待确认 {stats['日期待确认']} / 电话待确认 {stats['电话待确认']})"
         )
+        for note in stats["列提示"]:
+            print(f"    [提示] {note}")
+
+    if not frames:
+        print("\n[错误] 所有文件都处理失败,没有可合并的数据")
+        return 1
 
     merged = pd.concat(frames, ignore_index=True)
 
     # 跨文件去重:不同人交来的表可能互相有重复记录
+    # v1.2.0:日期为"未知"的行不参与,避免把两条只是日期都没解析出来的不同记录误合并
     cross_dup = 0
     if not args.no_dedup:
         before = len(merged)
-        merged = merged.drop_duplicates(subset=["客户姓名", "联系电话", "消费金额", "消费日期"])
+        known = merged[merged["消费日期"] != "未知"]
+        unknown = merged[merged["消费日期"] == "未知"]
+        merged = pd.concat(
+            [known.drop_duplicates(subset=DEDUP_KEYS), unknown], ignore_index=True
+        )
         cross_dup = before - len(merged)
 
     # 按日期排序,空日期排最后
@@ -343,8 +438,26 @@ def main() -> int:
     with pd.ExcelWriter(args.output, engine="openpyxl") as writer:
         merged.to_excel(writer, sheet_name="清洗结果", index=False)
 
+        # v1.2.0 类型规范:把日期文本转成真正的日期单元格(yyyy-mm-dd),金额保留两位小数。
+        # 否则成品表里日期是文本,会被 WPS/Excel 标成"未识别为日期";金额虽已是数字,统一补两位小数格式。
+        result_ws = writer.sheets["清洗结果"]
+        headers = [c.value for c in result_ws[1]]
+        date_idx = headers.index("消费日期")
+        amt_idx = headers.index("消费金额")
+        for row in result_ws.iter_rows(min_row=2):
+            d_cell = row[date_idx]
+            a_cell = row[amt_idx]
+            if isinstance(d_cell.value, str) and d_cell.value != "未知":
+                try:
+                    d_cell.value = datetime.datetime.strptime(d_cell.value, "%Y-%m-%d").date()
+                    d_cell.number_format = "yyyy-mm-dd"
+                except ValueError:
+                    pass
+            if isinstance(a_cell.value, (int, float)):
+                a_cell.number_format = "0.00"
+
         # 第二个 sheet 放统计,客户打开就能看到处理过程
-        summary = pd.DataFrame(all_stats)
+        summary = pd.DataFrame(all_stats).drop(columns=["列提示"])
         summary.loc[len(summary)] = {
             "文件": "合计",
             "原始行数": summary["原始行数"].sum(),
@@ -352,16 +465,28 @@ def main() -> int:
             "无效行剔除": summary["无效行剔除"].sum(),
             "去重剔除": summary["去重剔除"].sum(),
             "日期待确认": summary["日期待确认"].sum(),
+            "电话待确认": summary["电话待确认"].sum(),
             "保留行数": len(merged),
         }
         summary.to_excel(writer, sheet_name="清洗统计", index=False)
 
-        # 自动列宽,让客户打开时不是一列挤在一起
-        for sheet_name in writer.sheets:
-            worksheet = writer.sheets[sheet_name]
+        # v1.2.0 排版:表头与数据按列显式对齐(数字右对齐、文本居中,表头跟随数据),
+        # 列宽按中文双倍宽度计算,冻结首行——解决"表头和数据看起来没对齐"的问题
+        for worksheet in writer.sheets.values():
             for column_cells in worksheet.columns:
-                max_len = max((len(str(c.value)) for c in column_cells if c.value is not None), default=8)
-                worksheet.column_dimensions[column_cells[0].column_letter].width = min(max_len * 2 + 4, 30)
+                letter = column_cells[0].column_letter
+                data_values = [c.value for c in column_cells[1:] if c.value is not None]
+                numeric = bool(data_values) and all(isinstance(v, (int, float)) for v in data_values)
+                horiz = "right" if numeric else "center"
+                for cell in column_cells:
+                    cell.alignment = Alignment(horizontal=horiz, vertical="center")
+                column_cells[0].font = Font(bold=True)
+                max_len = max(
+                    (_display_width(c.value) for c in column_cells if c.value is not None),
+                    default=8,
+                )
+                worksheet.column_dimensions[letter].width = max(min(max_len + 4, 40), 10)
+            worksheet.freeze_panes = "A2"
 
     # ------- 写文本报告 -------
     report_path = os.path.join(out_dir or ".", "清洗报告.txt")
@@ -370,26 +495,33 @@ def main() -> int:
         f.write("Excel 批量清洗报告\n")
         f.write("=" * 40 + "\n")
         f.write(f"处理时间:{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write(f"输入目录:{os.path.abspath(args.input)}\n")
-        f.write(f"输出文件:{os.path.abspath(args.output)}\n")
-        f.write(f"文件数量:{len(files)} 个\n")
+        f.write(f"输入目录:{_mask_user_path(os.path.abspath(args.input))}\n")
+        f.write(f"输出文件:{_mask_user_path(os.path.abspath(args.output))}\n")
+        f.write(f"文件数量:{len(files)} 个(成功 {len(all_stats)} / 失败 {len(failed_files)})\n")
         f.write(f"歧义日期解释约定:{order_desc},可用 --date-order 切换\n")
         f.write(f"原始总行数:{total_raw} 行\n")
         f.write(f"最终有效行数:{len(merged)} 行\n")
         f.write(f"跨文件重复剔除:{cross_dup} 行\n")
         f.write(f"日期无法识别(已标为「未知」,建议人工确认):{sum(s['日期待确认'] for s in all_stats)} 行\n")
+        f.write(f"电话无法识别(已置空,建议人工确认):{sum(s['电话待确认'] for s in all_stats)} 行\n")
         f.write(f"总耗时:{elapsed:.2f} 秒\n\n")
         f.write("各文件明细:\n")
         for s in all_stats:
             f.write(
                 f"  {s['文件']}: 原始 {s['原始行数']},空行 {s['空行剔除']},"
                 f"无效 {s['无效行剔除']},重复 {s['去重剔除']},"
-                f"日期待确认 {s['日期待确认']},保留 {s['保留行数']}\n"
+                f"日期待确认 {s['日期待确认']},电话待确认 {s['电话待确认']},保留 {s['保留行数']}\n"
             )
-        f.write("\n说明:空行=整行无数据;无效行=姓名或金额缺失;重复=姓名+电话+金额+日期完全相同\n")
+            for note in s["列提示"]:
+                f.write(f"    [提示] {note}\n")
+        if failed_files:
+            f.write("\n处理失败的文件(已跳过,不影响其他文件):\n")
+            for name, err in failed_files:
+                f.write(f"  {name}: {err}\n")
+        f.write("\n说明:空行=整行无数据;无效行=姓名或金额缺失;重复=姓名+电话+金额+日期完全相同(日期未知的行不参与去重)\n")
 
-    print(f"\n已写入:{args.output}")
-    print(f"已写入:{report_path}")
+    print(f"\n已写入:{_mask_user_path(os.path.abspath(args.output))}")
+    print(f"已写入:{_mask_user_path(os.path.abspath(report_path))}")
     print(f"总耗时:{elapsed:.2f} 秒")
     if total_raw:
         print(f"数据量:{total_raw} 行 -> {len(merged)} 行,有效率 {len(merged) / total_raw * 100:.1f}%")
