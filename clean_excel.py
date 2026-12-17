@@ -64,6 +64,14 @@ CANONICAL_COLUMNS = ["客户姓名", "联系电话", "消费金额", "消费日�
 # 去重键:文件内与跨文件去重共用这一处定义,以后改键只改这里(v1.2.0)
 DEDUP_KEYS = ["客户姓名", "联系电话", "消费金额", "消费日期"]
 
+# 「清洗统计」sheet 的列顺序。v1.2.1:在「去重剔除」后新增「跨文件去重」列,
+# 每个文件行为 0(单文件自身不涉及跨文件去重),只有合计行填实际跨文件去重行数,
+# 保证 原始 - 空行 - 无效 - 去重 - 跨文件去重 = 保留 这一笔账能对上
+STAT_COLUMNS = [
+    "文件", "原始行数", "空行剔除", "无效行剔除", "去重剔除", "跨文件去重",
+    "日期待确认", "电话待确认", "保留行数",
+]
+
 
 def _display_width(value) -> int:
     """列宽估算:中文等全角字符按 2 个宽度单位计,避免表头被挤得溢出到邻列。"""
@@ -457,17 +465,23 @@ def main() -> int:
                 a_cell.number_format = "0.00"
 
         # 第二个 sheet 放统计,客户打开就能看到处理过程
+        # v1.2.1 修复:合计行之前只汇总各文件内的「去重剔除」,跨文件去重 cross_dup 没算进去,
+        # 导致 合计行 原始 - 空行 - 无效 - 重复 ≠ 保留,凭空少掉的行没有一栏能解释。
+        # 现在单独加一列「跨文件去重」,合计行填 cross_dup,账就平了。
         summary = pd.DataFrame(all_stats).drop(columns=["列提示"])
+        summary["跨文件去重"] = 0  # 单文件自身不涉及跨文件去重,只有合计行有值
         summary.loc[len(summary)] = {
             "文件": "合计",
-            "原始行数": summary["原始行数"].sum(),
-            "空行剔除": summary["空行剔除"].sum(),
-            "无效行剔除": summary["无效行剔除"].sum(),
-            "去重剔除": summary["去重剔除"].sum(),
-            "日期待确认": summary["日期待确认"].sum(),
-            "电话待确认": summary["电话待确认"].sum(),
+            "原始行数": int(summary["原始行数"].sum()),
+            "空行剔除": int(summary["空行剔除"].sum()),
+            "无效行剔除": int(summary["无效行剔除"].sum()),
+            "去重剔除": int(summary["去重剔除"].sum()),
+            "跨文件去重": int(cross_dup),
+            "日期待确认": int(summary["日期待确认"].sum()),
+            "电话待确认": int(summary["电话待确认"].sum()),
             "保留行数": len(merged),
         }
+        summary = summary[STAT_COLUMNS]
         summary.to_excel(writer, sheet_name="清洗统计", index=False)
 
         # v1.2.0 排版:表头与数据按列显式对齐(数字右对齐、文本居中,表头跟随数据),
